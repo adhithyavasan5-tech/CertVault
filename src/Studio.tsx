@@ -1,4 +1,4 @@
-import { useEffect, useState } from 'react'
+import { useEffect, useRef, useState } from 'react'
 import { useNavigate, useSearchParams } from 'react-router-dom'
 import { db, ok, categories, Cert, Page } from './lib'
 import { defaults, makePdf, save, share, Opts } from './pdf'
@@ -11,6 +11,7 @@ export default function Studio() {
   const only = useSearchParams()[0].get('id') ?? '', nav = useNavigate()
   const [all, setAll] = useState<{ c: Cert; pages: Item[] }[]>([]), [pages, setPages] = useState<Item[]>(kept.get(only)?.pages ?? []), [o, setO] = useState<Opts>(kept.get(only)?.o ?? defaults)
   const [q, setQ] = useState(''), [filter, setFilter] = useState(''), [zoom, setZoom] = useState(100), [busy, setBusy] = useState(true), [note, setNote] = useState(''), [pdfUrl, setPdfUrl] = useState(''), [from, setFrom] = useState(-1)
+  const transferActive = useRef(false)
   useEffect(() => {
     let active = true
     ;(async () => {
@@ -33,12 +34,14 @@ export default function Studio() {
   const add = (items: Item[]) => setPages(old => [...old, ...items.filter(i => !old.some(p => p.id === i.id))])
   const move = (a: number, b: number) => setPages(old => { const next = [...old]; next.splice(b, 0, ...next.splice(a, 1)); return next })
   const run = async (action: 'save' | 'share') => {
-    setBusy(true); setNote('Creating PDF…')
+    if (transferActive.current) return
+    transferActive.current = true
+    setBusy(true); setNote(action === 'save' ? 'Preparing PDF download…' : 'Preparing PDF for sharing…')
     try {
       const file = await makePdf(pages, o); setPdfUrl(URL.createObjectURL(file))
-      if (action === 'save') { save(file); setNote(`Download started: ${file.name}`) } else setNote(await share(file))
+      setNote(action === 'save' ? await save(file) : await share(file))
     } catch (e) { setNote((e as Error).message) }
-    setBusy(false)
+    finally { transferActive.current = false; setBusy(false) }
   }
   const check = (key: 'numbers' | 'cover' | 'compress' | 'landscape', label: string) => <label className="check"><input type="checkbox" checked={o[key]} onChange={e => setO({ ...o, [key]: e.target.checked })} />{label}</label>
   return <><button onClick={() => history.state?.idx > 0 ? nav(-1) : nav('/')}>Back</button><h1>All Certificates</h1>

@@ -1,21 +1,98 @@
 import { db, ok, Page } from './lib'
+import { Capacitor } from '@capacitor/core'
+import { Directory, Filesystem } from '@capacitor/filesystem'
+import { Share } from '@capacitor/share'
 export type Opts = { size: 'original' | 'a4' | 'letter'; landscape: boolean; numbers: boolean; cover: boolean; compress: boolean; title: string }
 export const defaults: Opts = { size: 'a4', landscape: false, numbers: false, cover: false, compress: false, title: 'My certificates' }
 const sizes = { a4: [595.28, 841.89], letter: [612, 792] }
 export const safeName = (s: string) => s.replace(/[^\p{L}\p{N} _.-]/gu, '').trim().replace(/\s+/g, '_') || 'certificate'
+const extensionFor = (type: string, path: string) => ({ 'application/pdf': 'pdf', 'image/png': 'png', 'image/jpeg': 'jpg', 'image/webp': 'webp' } as Record<string, string>)[type] ?? path.split('?')[0].match(/\.([a-z0-9]{1,8})$/i)?.[1]?.toLowerCase()
+const safeFileName = (name: string) => {
+  const match = name.match(/^(.*?)(\.[a-z0-9]{1,8})$/i)
+  return `${safeName(match ? match[1] : name)}${match ? match[2].toLowerCase() : ''}`
+}
 export async function fetchFile(path: string, name: string) {
   const blob = ok(await db.storage.from('certificates').download(path))!
-  return new File([blob], `${safeName(name)}.${blob.type === 'image/png' ? 'png' : 'jpg'}`, { type: blob.type })
+  const extension = extensionFor(blob.type, path)
+  if (!extension) throw new Error(`The stored file type for ${name} is not supported for download.`)
+  const mime = blob.type || ({ pdf: 'application/pdf', png: 'image/png', jpg: 'image/jpeg', jpeg: 'image/jpeg', webp: 'image/webp' } as Record<string, string>)[extension] || 'application/octet-stream'
+  return new File([blob], `${safeName(name)}.${extension}`, { type: mime })
 }
-export function save(file: File) {
-  const a = document.createElement('a'); a.href = URL.createObjectURL(file); a.download = file.name; a.click()
-  setTimeout(() => URL.revokeObjectURL(a.href), 1000)
+function fileAsBase64(file: File) {
+  return new Promise<string>((resolve, reject) => {
+    const reader = new FileReader()
+    reader.onerror = () => reject(reader.error ?? new Error('Could not read the file for Android.'))
+    reader.onload = () => {
+      const result = String(reader.result ?? '')
+      const comma = result.indexOf(',')
+      if (comma < 0) reject(new Error('Could not encode the file for Android.'))
+      else resolve(result.slice(comma + 1))
+    }
+    reader.readAsDataURL(file)
+  })
+}
+async function writeNativeFile(file: File, directory: Directory, name = safeFileName(file.name)) {
+  const result = await Filesystem.writeFile({ path: name, data: await fileAsBase64(file), directory, recursive: true })
+  return result.uri
+}
+export async function save(file: File) {
+  const name = safeFileName(file.name)
+  if (Capacitor.isNativePlatform()) {
+    try {
+      const permission = await Filesystem.checkPermissions()
+      if (permission.publicStorage !== 'granted') {
+        const requested = await Filesystem.requestPermissions()
+        if (requested.publicStorage !== 'granted') throw new Error('Storage permission was not granted.')
+      }
+      await writeNativeFile(file, Directory.Documents, name)
+      return `Saved ${name} to the Documents folder.`
+    } catch (error) {
+      throw new Error(`Could not save ${name} to Documents: ${error instanceof Error ? error.message : String(error)}`)
+    }
+  }
+  const url = URL.createObjectURL(file), a = document.createElement('a')
+  a.href = url; a.download = name; a.rel = 'noopener'; a.style.display = 'none'
+  document.body.append(a)
+  try { a.click() } catch (error) { URL.revokeObjectURL(url); a.remove(); throw error }
+  setTimeout(() => { URL.revokeObjectURL(url); a.remove() }, 60_000)
+  return `Download started: ${name}. Check your browser downloads if it does not appear.`
 }
 export async function share(file: File) {
-  if (navigator.canShare?.({ files: [file] })) {
-    try { await navigator.share({ files: [file] }); return 'Sent to the share sheet.' } catch (e) { if ((e as Error).name === 'AbortError') return 'Sharing cancelled.' }
+  const name = safeFileName(file.name)
+  if (Capacitor.isNativePlatform()) {
+    const cacheName = `${crypto.randomUUID()}-${name}`
+    let message = '', operationError: unknown, cleanupError: unknown
+    try {
+      const uri = await writeNativeFile(file, Directory.Cache, cacheName)
+      const supported = await Share.canShare()
+      if (!supported.value) {
+        const saved = await save(file)
+        message = `Native file sharing is unavailable. ${saved} Attach it manually from there.`
+      } else {
+        await Share.share({ files: [uri], title: name, dialogTitle: `Share ${name}` })
+        message = `Android share sheet closed for ${name}. Delivery is handled by the app you selected.`
+      }
+    } catch (error) {
+      if (/share canceled|share cancelled|user canceled|user cancelled/i.test(error instanceof Error ? error.message : String(error))) message = 'Sharing cancelled.'
+      else operationError = error
+    } finally {
+      try { await Filesystem.deleteFile({ path: cacheName, directory: Directory.Cache }) } catch (error) { cleanupError = error }
+    }
+    if (operationError) throw new Error(`Could not share ${name}: ${operationError instanceof Error ? operationError.message : String(operationError)}${cleanupError ? ' The temporary file could not be removed from cache.' : ''}`)
+    if (cleanupError) return `${message} The temporary cache file could not be removed and may be cleared by Android later.`
+    return message
   }
-  save(file); return 'Sharing is not available here, so the file was downloaded.'
+  if (typeof navigator.share === 'function' && typeof navigator.canShare === 'function' && navigator.canShare({ files: [file] })) {
+    try {
+      await navigator.share({ files: [file], title: name })
+      return `Sharing completed for ${name}.`
+    } catch (error) {
+      if (error instanceof DOMException && error.name === 'AbortError') return 'Sharing cancelled.'
+      throw new Error(`Could not share ${name}: ${error instanceof Error ? error.message : String(error)}`)
+    }
+  }
+  const downloaded = await save(file)
+  return `File sharing is unavailable in this browser. ${downloaded} Attach it manually.`
 }
 async function shrink(blob: Blob) {
   const url = URL.createObjectURL(blob), img = new Image(); img.src = url

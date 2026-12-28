@@ -1,4 +1,4 @@
-import { FormEvent, ReactNode, Suspense, lazy, useCallback, useEffect, useState } from 'react'
+import { FormEvent, ReactNode, Suspense, lazy, useCallback, useEffect, useRef, useState } from 'react'
 import { createRoot } from 'react-dom/client'
 import { createBrowserRouter, Link, NavLink, Outlet, RouterProvider, useBlocker, useNavigate, useParams, useSearchParams } from 'react-router-dom'
 import type { Session } from '@supabase/supabase-js'
@@ -140,6 +140,8 @@ function Preview({ file }: { file: File }) {
 
 function Detail() {
   const { id = '' } = useParams(), nav = useNavigate(), t = useTask()
+  const [fileMessage, setFileMessage] = useState('')
+  const fileTransferActive = useRef(false)
   const [cert, setCert] = useState<Cert>(), [pages, setPages] = useState<(Page & { url: string; originalUrl?: string })[]>([])
   const load = useCallback(async () => {
     setCert(ok(await db.from('certificates').select('id,title,category,deleted_at,issuer,issued_on,favourite,created_at').eq('id', id).is('deleted_at', null).single()) as Cert)
@@ -152,6 +154,11 @@ function Detail() {
   }, [id])
   useEffect(() => { setCert(undefined); setPages([]); t.run(load) }, [load, t.run])
   const act = (fn: () => Promise<unknown>) => t.run(async () => { await fn(); await load() })
+  const transferFile = (work: () => Promise<string>) => {
+    if (fileTransferActive.current) return
+    fileTransferActive.current = true; setFileMessage('')
+    t.run(async () => { try { setFileMessage(await work()) } finally { fileTransferActive.current = false } })
+  }
   const move = (i: number, d: number) => act(async () => {
     const next = [...pages]; [next[i], next[i + d]] = [next[i + d], next[i]]
     for (const [position, p] of next.entries()) ok(await db.from('pages').update({ position }).eq('id', p.id))
@@ -164,11 +171,11 @@ function Detail() {
         <button onClick={() => confirm('Move to recently deleted?') && t.run(async () => { ok(await db.from('certificates').update({ deleted_at: new Date().toISOString() }).eq('id', id)); nav('/', { replace: true }) })}>Delete</button></div>
       <label>Add pages<input type="file" accept="image/jpeg,image/png" multiple onChange={e => { const files = [...e.target.files ?? []]; e.target.value = ''; act(() => upload(id, files, (pages.at(-1)?.position ?? -1) + 1)) }} /></label>
       {pages.map((p, i) => <figure key={p.id}><SignedImage bucket="certificates" path={p.path} src={p.url} alt={`Page ${i + 1}`} style={{ rotate: `${p.rotation}deg` }} />
-        <figcaption>Page {i + 1}<button onClick={() => t.run(async () => save(await fetchFile(p.path, `${cert.title}_${i + 1}`)))}>Download image</button><button onClick={() => t.run(async () => { await share(await fetchFile(p.path, `${cert.title}_${i + 1}`)) })}>Share image</button>
-          {p.original_path && <button onClick={() => t.run(async () => save(await fetchFile(p.original_path!, `${cert.title}_${i + 1}_original`)))}>Download original</button>}<a href={p.originalUrl ?? p.url} target="_blank" rel="noreferrer">Open original</a><button disabled={!i} onClick={() => move(i, -1)}>Move up</button><button disabled={i === pages.length - 1} onClick={() => move(i, 1)}>Move down</button>
+        <figcaption>Page {i + 1}<button onClick={() => transferFile(async () => save(await fetchFile(p.path, `${cert.title}_${i + 1}`)))}>Download image</button><button onClick={() => transferFile(async () => share(await fetchFile(p.path, `${cert.title}_${i + 1}`)))}>Share image</button>
+          {p.original_path && <button onClick={() => transferFile(async () => save(await fetchFile(p.original_path!, `${cert.title}_${i + 1}_original`)))}>Download original</button>}<a href={p.originalUrl ?? p.url} target="_blank" rel="noreferrer">Open original</a><button disabled={!i} onClick={() => move(i, -1)}>Move up</button><button disabled={i === pages.length - 1} onClick={() => move(i, 1)}>Move down</button>
           <button onClick={() => act(async () => ok(await db.from('pages').update({ rotation: (p.rotation + 90) % 360 }).eq('id', p.id)))}>Rotate</button>
           <button onClick={() => confirm('Permanently remove this page?') && act(async () => { ok(await db.storage.from('certificates').remove([p.path, p.original_path].filter((x): x is string => !!x))); ok(await db.from('pages').delete().eq('id', p.id)) })}>Remove</button></figcaption></figure>)}
-    </fieldset><Status {...t} /></>
+    </fieldset><Status {...t} />{fileMessage && <p role="status">{fileMessage}</p>}</>
 }
 
 type Profile = {
